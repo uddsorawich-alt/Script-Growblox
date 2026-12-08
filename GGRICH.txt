@@ -33,8 +33,12 @@ do
     end)
 end
 
+if not game:IsLoaded() then
+    pcall(function() game.Loaded:Wait() end)
+end
+
 ---------------------------------------------------------------------
--- SERVICES & MODULES
+-- SERVICES & SAFE MODULE LOADER (NO INFINITE YIELD)
 ---------------------------------------------------------------------
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -45,20 +49,87 @@ local TeleportService = game:GetService("TeleportService")
 local GuiService = game:GetService("GuiService")
 local HttpService = game:GetService("HttpService")
 
-local LocalPlayer = Players.LocalPlayer
-local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
-local Shared = ReplicatedStorage:WaitForChild("Shared")
-local WorldRemotes = ReplicatedStorage:WaitForChild("WorldRemotes")
-local SetTileRemote = WorldRemotes:FindFirstChild("SetTile")
+local LocalPlayer = Players.LocalPlayer or Players.PlayerAdded:Wait()
+local PlayerGui = LocalPlayer:WaitForChild("PlayerGui", 10)
+local PlayerScripts = LocalPlayer:FindFirstChild("PlayerScripts")
 
-local ItemDB = require(Shared.ItemDB)
-local InventoryModule = require(Shared.Inventory)
-local NetOk, Net = pcall(require, Shared.Net)
+local Shared = ReplicatedStorage:FindFirstChild("Shared") or ReplicatedStorage:WaitForChild("Shared", 3)
+local WorldRemotes = ReplicatedStorage:FindFirstChild("WorldRemotes") or ReplicatedStorage:WaitForChild("WorldRemotes", 3)
+local GameGui = PlayerGui and (PlayerGui:FindFirstChild("GameGui") or PlayerGui:WaitForChild("GameGui", 3))
 
-local GameGui = PlayerGui:WaitForChild("GameGui")
-local ParticlesOk, ParticlesModule = pcall(require, GameGui:FindFirstChild("Particles") or Shared:FindFirstChild("Particles"))
-local MenuModOk, MenuModule = pcall(require, GameGui:FindFirstChild("WorldMenu") or Shared:FindFirstChild("WorldMenu"))
-local SfxOk, SfxModule = pcall(require, Shared:FindFirstChild("Sfx"))
+local function findRemote(name)
+    if WorldRemotes then
+        local r = WorldRemotes:FindFirstChild(name, true)
+        if r then return r end
+    end
+    return ReplicatedStorage:FindFirstChild(name, true)
+end
+
+local SetTileRemote = findRemote("SetTile")
+
+local function findModule(name)
+    if Shared then
+        local m = Shared:FindFirstChild(name, true)
+        if m and m:IsA("ModuleScript") then return m end
+    end
+    if GameGui then
+        local m = GameGui:FindFirstChild(name, true)
+        if m and m:IsA("ModuleScript") then return m end
+    end
+    local mRep = ReplicatedStorage:FindFirstChild(name, true)
+    if mRep and mRep:IsA("ModuleScript") then return mRep end
+    if PlayerScripts then
+        local mPs = PlayerScripts:FindFirstChild(name, true)
+        if mPs and mPs:IsA("ModuleScript") then return mPs end
+    end
+    if PlayerGui then
+        local mPg = PlayerGui:FindFirstChild(name, true)
+        if mPg and mPg:IsA("ModuleScript") then return mPg end
+    end
+    if type(getloadedmodules) == "function" then
+        local ok, mods = pcall(getloadedmodules)
+        if ok and type(mods) == "table" then
+            for _, mod in ipairs(mods) do
+                if typeof(mod) == "Instance" and mod:IsA("ModuleScript") and mod.Name == name then
+                    return mod
+                end
+            end
+        end
+    end
+    return nil
+end
+
+local function requireModule(name)
+    local mod = findModule(name)
+    if mod then
+        local ok, res = pcall(require, mod)
+        if ok and res ~= nil then return true, res end
+    end
+    return false, nil
+end
+
+local ItemDBOk, ItemDB = requireModule("ItemDB")
+if not ItemDBOk or type(ItemDB) ~= "table" then
+    ItemDB = {}
+    if type(getgc) == "function" then
+        for _, v in ipairs(getgc(true)) do
+            if type(v) == "table" then
+                local sample = rawget(v, 2) or rawget(v, 3) or rawget(v, 112)
+                if type(sample) == "table" and type(rawget(sample, "name")) == "string" and rawget(sample, "kind") ~= nil then
+                    ItemDB = v
+                    ItemDBOk = true
+                    break
+                end
+            end
+        end
+    end
+end
+
+local InvModOk, InventoryModule = requireModule("Inventory")
+local NetOk, Net = requireModule("Net")
+local ParticlesOk, ParticlesModule = requireModule("Particles")
+local MenuModOk, MenuModule = requireModule("WorldMenu")
+local SfxOk, SfxModule = requireModule("Sfx")
 
 local WindUI = loadstring(game:HttpGet(
     "https://github.com/Footagesus/WindUI/releases/latest/download/main.lua"
@@ -272,7 +343,7 @@ do (function()
     local function read()
         if not canFile then return nil end
         local okE, exists = pcall(isfile, Config.Path)
-        if not okE or not exists then return nil end
+        if not okE or exists ~= true then return nil end
         local okR, raw = pcall(readfile, Config.Path)
         if not okR or type(raw) ~= "string" then return nil end
         local okD, data = pcall(HttpService.JSONDecode, HttpService, raw)
@@ -373,8 +444,30 @@ Farmer.HarvestMs = math.max(Farmer.HarvestMs, 140)
 Farmer.PlantMs = math.max(Farmer.PlantMs, 140)
 
 ---------------------------------------------------------------------
--- GAME REFERENCES (getgc & Upvalues)
+-- INPUT WRAPPER & GAME REFERENCES (getgc & Upvalues)
 ---------------------------------------------------------------------
+local OrigIsDown = nil
+local function isDownWrapper(saved, key, ...)
+    if AutoInput.active then
+        if key == "keyLeft" then return AutoInput.left end
+        if key == "keyRight" then return AutoInput.right end
+        if key == "keyJump" then return AutoInput.jump end
+        if key == "keyDown" then return AutoInput.down end
+    end
+    return OrigIsDown(saved, key, ...)
+end
+
+local function hookInputTable(tbl)
+    if not OrigIsDown and type(tbl) == "table" and type(rawget(tbl, "isDown")) == "function" then
+        OrigIsDown = rawget(tbl, "isDown")
+        tbl.isDown = isDownWrapper
+    end
+end
+
+if MenuModOk and type(MenuModule) == "table" then
+    hookInputTable(MenuModule)
+end
+
 local getconsts = (debug and debug.getconstants) or getconstants
 
 local function getUpvalues(fn)
@@ -495,8 +588,13 @@ local function isGameFn(fn)
         if ok and res then return false end
     end
     local ok, src = pcall(debug.info, fn, "s")
-    if ok and type(src) == "string" and src ~= "" and not string.find(src, "GameGui", 1, true) then
-        return false
+    if ok and type(src) == "string" and src ~= "" then
+        if not (string.find(src, "GameGui", 1, true)
+            or string.find(src, "PlayerScripts", 1, true)
+            or string.find(src, "ReplicatedStorage", 1, true)
+            or string.find(src, "StarterPlayer", 1, true)) then
+            return false
+        end
     end
     return true
 end
@@ -520,8 +618,11 @@ local function findRefs()
             end
             if not Refs.Inv then
                 local ok, isInv = pcall(function()
-                    return getmetatable(v) == InventoryModule and type(rawget(v, "slots")) == "table"
-                        and rawget(v, "capacity") ~= nil
+                    if type(rawget(v, "slots")) ~= "table" or rawget(v, "capacity") == nil then return false end
+                    if InvModOk and InventoryModule then
+                        return getmetatable(v) == InventoryModule
+                    end
+                    return type(rawget(v, "count")) == "function"
                 end)
                 if ok and isInv then Refs.Inv = v end
             end
@@ -535,6 +636,9 @@ local function findRefs()
                 end)
                 if ok and isMenu then Refs.Menu = v end
             end
+            if not OrigIsDown and type(rawget(v, "isDown")) == "function" then
+                pcall(hookInputTable, v)
+            end
             if not Refs.Gems then
                 local ok, isG = pcall(function() return type(rawget(v, "addGems")) == "function" end)
                 if ok and isG then Refs.Gems = v end
@@ -545,7 +649,7 @@ local function findRefs()
                 end)
                 if ok and isH then Refs.Hud = v end
             end
-            if ParticlesOk then
+            if ParticlesOk and ParticlesModule then
                 local ok, isP = pcall(function()
                     return getmetatable(v) == ParticlesModule and type(rawget(v, "live")) == "table"
                         and type(rawget(v, "free")) == "table"
@@ -560,7 +664,7 @@ local function findRefs()
             end
         end
         if Refs.World and Refs.Inv and Refs.SetTile and Refs.State and Refs.Punch
-            and Refs.Menu and Refs.Gems and Refs.Hud then
+            and Refs.Menu and Refs.Gems and Refs.Hud and OrigIsDown then
             break
         end
     end
@@ -593,7 +697,7 @@ end
 
 local function placeableIds()
     local ids = {}
-    if Refs.Inv then
+    if Refs.Inv and type(Refs.Inv.slots) == "table" then
         for _, slot in ipairs(Refs.Inv.slots) do
             if slot.id and (slot.n or 0) > 0 and isPlaceable(slot.id) then
                 ids[#ids + 1] = slot.id
@@ -606,7 +710,7 @@ end
 
 local function seedIds()
     local ids = {}
-    if Refs.Inv then
+    if Refs.Inv and type(Refs.Inv.slots) == "table" then
         for _, slot in ipairs(Refs.Inv.slots) do
             local it = slot.id and ItemDB[slot.id]
             if it and it.kind == "seed" and (slot.n or 0) > 0 then
@@ -899,7 +1003,7 @@ end
 ---------------------------------------------------------------------
 -- AUTO COLLECT
 ---------------------------------------------------------------------
-local TakeDropRemote = WorldRemotes:FindFirstChild("TakeDrop")
+local TakeDropRemote = findRemote("TakeDrop")
 
 local function isDropList(t)
     if type(t) ~= "table" or t == Refs.World then return false end
@@ -946,8 +1050,8 @@ local function findDropRefs(deep)
             elseif not Drops.update and type(u) == "function" then Drops.update = u end
         end
     end
-    local ev = WorldRemotes:FindFirstChild("DropTaken")
-    if not Drops.list and ev and getconnections then
+    local ev = findRemote("DropTaken")
+    if not Drops.list and ev and ev:IsA("RemoteEvent") and getconnections then
         local ok, conns = pcall(getconnections, ev.OnClientEvent)
         if ok and type(conns) == "table" then
             for _, c in ipairs(conns) do
@@ -1187,7 +1291,7 @@ local function waitNearDrops(maxSec)
 end
 
 ---------------------------------------------------------------------
--- LITE MODE & INPUT WRAPPER
+-- LITE MODE
 ---------------------------------------------------------------------
 local DummyLabel = setmetatable({}, { __index = function() return 0 end, __newindex = function() end })
 local DummyParticle = setmetatable({ l = DummyLabel, k = {} }, { __index = function() return 0 end, __newindex = function() end })
@@ -1206,8 +1310,8 @@ local function setLite(on)
     State.LiteMode = on
     if on then
         if #LiteSaved == 0 then
-            if ParticlesOk then liteOverride(ParticlesModule, "spawn", function() return DummyParticle end) end
-            if SfxOk then
+            if ParticlesOk and ParticlesModule then liteOverride(ParticlesModule, "spawn", function() return DummyParticle end) end
+            if SfxOk and SfxModule then
                 liteOverride(SfxModule, "play", function() return NullSound end)
                 liteOverride(SfxModule, "playAt", function() return NullSound end)
             end
@@ -1223,22 +1327,6 @@ local function setLite(on)
         for _, s in ipairs(LiteSaved) do pcall(function() s[1][s[2]] = s[3] end) end
         table.clear(LiteSaved)
     end
-end
-
-local OrigIsDown = nil
-local function isDownWrapper(saved, key, ...)
-    if AutoInput.active then
-        if key == "keyLeft" then return AutoInput.left end
-        if key == "keyRight" then return AutoInput.right end
-        if key == "keyJump" then return AutoInput.jump end
-        if key == "keyDown" then return AutoInput.down end
-    end
-    return OrigIsDown(saved, key, ...)
-end
-
-if MenuModOk and type(MenuModule) == "table" and type(rawget(MenuModule, "isDown")) == "function" then
-    OrigIsDown = rawget(MenuModule, "isDown")
-    MenuModule.isDown = isDownWrapper
 end
 
 ---------------------------------------------------------------------
@@ -2581,7 +2669,8 @@ function Auto.findTreesDeep()
         elseif type(v) == "function" then addFn(v) end
     end
     if getconnections then
-        for _, ev in ipairs(WorldRemotes:GetChildren()) do
+        local remoteContainer = WorldRemotes or ReplicatedStorage
+        for _, ev in ipairs(remoteContainer:GetDescendants()) do
             if ev:IsA("RemoteEvent") then
                 local ok, conns = pcall(getconnections, ev.OnClientEvent)
                 if ok and type(conns) == "table" then
@@ -2612,7 +2701,7 @@ end
 local function findTreeRefs()
     Refs.Trees, Refs.TreeMode, Refs.TreeP = nil, nil, nil
     if Auto.findTreesStruct() then return true end
-    local ev = WorldRemotes:FindFirstChild("TreeChanged")
+    local ev = findRemote("TreeChanged")
     if ev and ev:IsA("RemoteEvent") and getconnections then
         local ok, conns = pcall(getconnections, ev.OnClientEvent)
         if ok and type(conns) == "table" then
@@ -3606,7 +3695,6 @@ end)() end
 ---------------------------------------------------------------------
 -- ANTI-AFK & AUTO REJOIN WORLD เดิม
 ---------------------------------------------------------------------
--- 1) Anti-AFK (กันหลุดเมื่อยืนนิ่งเกิน 20 นาที)
 table.insert(Connections, LocalPlayer.Idled:Connect(function()
     if State.AntiAfk and alive() then
         pcall(function()
@@ -3630,14 +3718,12 @@ task.spawn(function()
     end
 end)
 
--- 2) Auto Rejoin World เดิม (เมื่อถูกเตะออกจาก World กลับหน้าเมนูเลือก World)
 task.spawn(function()
     while alive() do
         task.wait(1.5)
         local curWorld = WorldNav.worldName()
         local px = getPlayerTile()
 
-        -- อัปเดตชื่อ World ล่าสุดอัตโนมัติเมื่ออยู่ใน World
         if px and curWorld ~= "" then
             Rejoin.LastWorld = curWorld
             if Rejoin.TargetWorld == "" then
@@ -3652,7 +3738,6 @@ task.spawn(function()
                 local resumeMode = Rejoin.LastMode
                 local resumeTile = Rejoin.LastTile
 
-                -- หยุดลูปชั่วคราวโดยยังคงสถานะ LastMode ไว้เพื่อรันต่อหลังเข้า World
                 if State.Running then stopFarm(nil, true) end
                 if Farmer.Running then stopFarmer(nil, true) end
                 if Pabrik.Running then Pabrik.stop(nil, true) end
@@ -3697,7 +3782,6 @@ task.spawn(function()
     end
 end)
 
--- 3) Auto Rejoin เซิร์ฟเวอร์ Roblox (กรณีโดนตัดการเชื่อมต่อเน็ต/เซิร์ฟเวอร์)
 local serverRejoining = false
 local function triggerServerRejoin()
     if serverRejoining or not Rejoin.ServerRejoin or not alive() then return end
