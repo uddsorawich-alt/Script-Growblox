@@ -90,24 +90,71 @@ if not ItemDB then
         end
     end
 end
+-- Game baru: modul tidak lagi ada di ReplicatedStorage. Cari tabelnya langsung di memori game (getgc).
+local function gcAll(pred)
+    local res = {}
+    if not getgc then return res end
+    for _, v in ipairs(getgc(true)) do
+        if type(v) == "table" then
+            local ok, hit = pcall(pred, v)
+            if ok and hit then res[#res + 1] = v end
+        end
+    end
+    return res
+end
+
+if not ItemDB then
+    -- data item: tabel besar [id] = { name =, kind = ... }
+    local best, bestN = nil, 0
+    for _, v in ipairs(gcAll(function(t)
+        local n, seeds = 0, 0
+        for k, e in pairs(t) do
+            if type(k) == "number" and type(e) == "table" and type(rawget(e, "name")) == "string" then
+                n += 1
+                if rawget(e, "kind") == "seed" then seeds += 1 end
+            end
+        end
+        return n >= 20 and seeds >= 1
+    end)) do
+        local n = 0
+        for _ in pairs(v) do n += 1 end
+        if n > bestN then best, bestN = v, n end
+    end
+    ItemDB = best
+end
 if not ItemDB then
     warn("[GGRICH] Data item game (ItemDB) tidak ketemu: struktur game berubah. Jalankan GGRICH_Scan.lua lalu kirim hasilnya.")
     error("GGRICH: ItemDB tidak ketemu")
 end
 
-local InventoryModule = tryRequire(gameModule("Inventory")) or {}
+local InventoryModule = tryRequire(gameModule("Inventory"))
+if not InventoryModule then
+    -- kelas inventori = metatable dari objek tas (punya slots + capacity)
+    local inv = gcAll(function(t)
+        return type(rawget(t, "slots")) == "table" and rawget(t, "capacity") ~= nil and getmetatable(t) ~= nil
+    end)[1]
+    InventoryModule = inv and getmetatable(inv) or {}
+end
 local NetOk, Net = pcall(function() return require(gameModule("Net")) end)
 
-local GameGui = PlayerGui:WaitForChild("GameGui", 15)
+local GameGui = PlayerGui:WaitForChild("GameGui", 5)
 if not GameGui then
-    warn("[GGRICH] GameGui tidak ketemu: UI game berubah. Jalankan GGRICH_Scan.lua lalu kirim hasilnya.")
-    error("GGRICH: GameGui tidak ketemu")
+    warn("[GGRICH] GameGui tidak ada (UI game berubah), memakai PlayerGui")
+    GameGui = PlayerGui
 end
 local function guiModule(name)
     return GameGui:FindFirstChild(name) or findDesc(GameGui, name, "ModuleScript")
 end
 local ParticlesOk, ParticlesModule = pcall(function() return require(guiModule("Particles")) end)
 local MenuModOk, MenuModule = pcall(function() return require(guiModule("WorldMenu")) end)
+if not (MenuModOk and type(MenuModule) == "table") then
+    -- WorldMenu sekarang LocalScript: ambil tabel menunya dari memori
+    MenuModule = gcAll(function(t)
+        return type(rawget(t, "isDown")) == "function" and type(rawget(t, "openBackpack")) == "function"
+    end)[1]
+    MenuModOk = MenuModule ~= nil
+    MenuModule = MenuModule or {}
+end
 local SfxOk, SfxModule = pcall(function() return require(gameModule("Sfx")) end)
 
 local WindUI = loadstring(game:HttpGet(
@@ -681,7 +728,8 @@ local function isGameFn(fn)
         if ok and res then return false end
     end
     local ok, src = pcall(debug.info, fn, "s")
-    if ok and type(src) == "string" and src ~= "" and not string.find(src, "GameGui", 1, true) then
+    if ok and type(src) == "string" and src ~= "" and not (string.find(src, "GameGui", 1, true) or string.find(src, "PlayerScripts", 1, true)
+        or string.find(src, "PlayerGui", 1, true) or string.find(src, "WorldMenu", 1, true)) then
         return false
     end
     return true
